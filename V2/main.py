@@ -9,7 +9,11 @@ from queue import Empty
 from tkinter import messagebox, ttk
 from typing import Optional
 
-from controller import SerialWorker, WorkerEvent
+from controller import (
+    DEFAULT_RESPONSE_TIMEOUT_SECONDS,
+    SerialWorker,
+    WorkerEvent,
+)
 from protocol import (
     ActStatus,
     capacitor_command,
@@ -18,6 +22,7 @@ from protocol import (
     parse_fault_vector,
     parse_uptime,
     preset_command,
+    store_preset_command,
     validate_maintenance_command,
 )
 
@@ -28,7 +33,10 @@ RFV_INTERVAL_SECONDS = 3.0
 RECONNECT_DELAYS = (1.0, 2.0, 5.0, 10.0)
 STATUS_STALE_SECONDS = 1.0
 FAULT_STALE_SECONDS = 6.0
-RESPONSE_TIMEOUT_SECONDS = 1.0
+RESPONSE_TIMEOUT_SECONDS = DEFAULT_RESPONSE_TIMEOUT_SECONDS
+POLL_TIMEOUT_SECONDS = 3.0
+MANUAL_COMMAND_LOCKOUT_SECONDS = 0.25
+ACTION_QUEUE_LIMIT = 8
 GRAPH_WINDOW_SECONDS = 60.0
 GRAPH_CHANNELS = {
     "DC Bias (RDC)": "rdc",
@@ -44,6 +52,13 @@ class PendingRequest:
     kind: str
     command: str
     target: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class ActionIntent:
+    kind: str
+    value: str
+    channel: Optional[str] = None
 
 
 def positive_seconds(value: str) -> float:
@@ -85,7 +100,14 @@ def parse_args() -> argparse.Namespace:
         type=positive_seconds,
         default=POLL_INTERVAL_SECONDS,
         metavar="SECONDS",
-        help="ACT polling interval (default: 0.2 seconds)",
+        help="minimum pause after an ACT reply before the next ACT request",
+    )
+    parser.add_argument(
+        "--response-timeout",
+        type=positive_seconds,
+        default=RESPONSE_TIMEOUT_SECONDS,
+        metavar="SECONDS",
+        help="serial response timeout (default: 5 seconds)",
     )
     parser.add_argument(
         "--rut-interval",
@@ -108,7 +130,13 @@ def parse_args() -> argparse.Namespace:
         metavar="SECONDS,...",
         help="capped reconnect delays (default: 1,2,5,10 seconds)",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.response_timeout <= POLL_TIMEOUT_SECONDS:
+        parser.error(
+            "--response-timeout must exceed the "
+            f"{POLL_TIMEOUT_SECONDS:g}-second polling timeout"
+        )
+    return args
 
 
 class MW10DApp:
@@ -128,6 +156,8 @@ class MW10DApp:
         self.rfv_interval = rfv_interval
         self._request_id = 0
         self._pending: Optional[PendingRequest] = None
+        self._action_queue = deque()
+        self._action_readback_required = False
         self._last_status: Optional[ActStatus] = None
         self._last_status_at = 0.0
         self._fault_vector: Optional[int] = None
@@ -141,6 +171,12 @@ class MW10DApp:
         self._maintenance_acknowledged = False
         self._allow_auto_preset_c = False
         self._theme_name = "light"
+        self.status_stale_seconds = STATUS_STALE_SECONDS
+        self.poll_timeout_seconds = POLL_TIMEOUT_SECONDS
+        self.manual_command_lockout_seconds = MANUAL_COMMAND_LOCKOUT_SECONDS
+        self.response_timeout_seconds = worker.response_timeout
+        self._manual_lockout_until = 0.0
+        self._poll_wait_started = 0.0
         self._palette = {}
         self._closing = False
         self._graph_points = deque()
@@ -205,19 +241,27 @@ class MW10DApp:
         panel.columnconfigure(3, weight=0)
         panel.columnconfigure(4, weight=1)
 
-        self._mode_button = ttk.Button(
+        self._mode_display = ttk.Label(
             panel,
             text="Mode: Unknown",
+            font=("", 11, "bold"),
+        )
+        self._mode_display.grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 8)
+        )
+        self._mode_button = ttk.Button(
+            panel,
+            text="Select mode",
             command=self._open_mode_popup,
             style="Control.TButton",
         )
-        self._mode_button.grid(
-            row=0, column=0, columnspan=5, sticky="ew", pady=(0, 8)
-        )
+        self._mode_button.grid(row=0, column=3, columnspan=2, sticky="e", pady=(0, 8))
 
         ttk.Label(panel, text="Preset", font=("", 10, "bold")).grid(
             row=1, column=1, sticky="e", padx=(0, 6)
         )
+        self._preset_display = ttk.Label(panel, text="Preset: Unknown")
+        self._preset_display.grid(row=1, column=0, sticky="w")
         self._preset_value = tk.StringVar(value="")
         self._preset_select = ttk.Combobox(
             panel,
@@ -406,6 +450,27 @@ class MW10DApp:
             set_button.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(5, 0))
             self._manual_widgets.extend((entry, set_button))
 
+        store_frame = ttk.Frame(self._manual_panel)
+        store_frame.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        store_frame.columnconfigure(1, weight=1)
+        ttk.Label(store_frame, text="Preset").grid(row=0, column=0, padx=(0, 6))
+        self._preset_store_value = tk.StringVar(value="0")
+        self._preset_store_select = ttk.Combobox(
+            store_frame,
+            textvariable=self._preset_store_value,
+            values=tuple("0123456789"),
+            state="disabled",
+            width=7,
+        )
+        self._preset_store_select.grid(row=0, column=1, sticky="w")
+        self._preset_store_button = ttk.Button(
+            store_frame,
+            text="Set as preset",
+            command=self._store_preset,
+            state="disabled",
+        )
+        self._preset_store_button.grid(row=0, column=2, padx=(6, 0), sticky="e")
+
     def _append_terminal(self, text: str) -> None:
         self._terminal.configure(state="normal")
         self._terminal.insert(tk.END, text)
@@ -426,12 +491,24 @@ class MW10DApp:
             self._handle_worker_event(event)
 
         now = time.monotonic()
-        if self._last_status is not None and now - self._last_status_at >= STATUS_STALE_SECONDS:
-            self._invalidate_status("ACT status is stale; controls are disabled.")
+        polling_timed_out = (
+            self._last_status is not None
+            and now - self._last_status_at >= self.poll_timeout_seconds
+        )
+        if self._last_status is not None and polling_timed_out:
+            self._device_state_label.configure(
+                text=f"State: {self._last_status.mode or 'Unknown'} (possibly stale)"
+            )
+        elif self._last_status is not None:
+            self._device_state_label.configure(
+                text=f"State: {self._last_status.mode or 'Unknown'}"
+            )
         if self._fault_vector is not None and now - self._fault_at >= FAULT_STALE_SECONDS:
             self._fault_vector = None
             self._fault_label.configure(text="Fault vector: Unknown")
             self._refresh_controls()
+        if now >= self._manual_lockout_until:
+            self._manual_lockout_until = 0.0
 
         if self._pending is None and self.worker.connected and not self.worker.busy:
             self._schedule_request(now)
@@ -446,14 +523,156 @@ class MW10DApp:
             self._transition_step = "mode_tam"
             if not self._start_request("mode_tam", "TAM", self._transition_target):
                 self._abort_mode_transition("Could not send tune-mode command.")
-        elif now >= self._next_act and self._last_status is None:
+        elif self._action_queue:
+            self._dispatch_action(now)
+        else:
+            due_requests = (
+                (self._next_act, 0, "act", "ACT"),
+                (self._next_rfv, 1, "rfv", "RFV"),
+                (self._next_rut, 2, "rut", "RUT="),
+            )
+            due_at, _priority, kind, command = min(due_requests)
+            if now >= due_at:
+                self._start_request(kind, command)
+
+    def _enqueue_action(self, action: ActionIntent) -> bool:
+        if (
+            action.kind == "manual_set"
+            and self._action_queue
+            and self._action_queue[-1].kind == action.kind
+            and self._action_queue[-1].channel == action.channel
+        ):
+            self._action_queue[-1] = action
+        elif len(self._action_queue) >= ACTION_QUEUE_LIMIT:
+            self._status_message = "Action queue is full; wait for pending actions to finish."
+            self._set_status_message()
+            return False
+        else:
+            self._action_queue.append(action)
+        self._status_message = (
+            f"Action queued ({len(self._action_queue)} waiting); checking device state before sending."
+        )
+        self._set_status_message()
+        return True
+
+    def _cancel_queued_actions(self) -> None:
+        self._action_queue.clear()
+
+    def _dispatch_action(self, now: float) -> None:
+        action = self._action_queue[0]
+        if self._action_readback_required:
+            if now >= self._next_act:
+                self._start_request("act", "ACT")
+            return
+        status = self._last_status
+        if status is None or now - self._last_status_at >= self.status_stale_seconds:
+            self._action_readback_required = True
             self._start_request("act", "ACT")
-        elif now >= self._next_rfv:
-            self._start_request("rfv", "RFV")
-        elif now >= self._next_rut:
-            self._start_request("rut", "RUT=")
-        elif now >= self._next_act:
-            self._start_request("act", "ACT")
+            return
+        if self._fault_vector is None or now - self._fault_at >= FAULT_STALE_SECONDS:
+            if now >= self._next_rfv:
+                self._start_request("rfv", "RFV")
+            return
+        if self._fault_vector != 0:
+            self._action_queue.popleft()
+            self._status_message = "Action not sent: device fault vector is active."
+            self._set_status_message()
+            return
+
+        command = ""
+        request_kind = ""
+        target = None
+        if action.kind in ("manual_set", "manual_step", "preset_store"):
+            if status.mode != "Manual Tune":
+                self._action_queue.popleft()
+                self._status_message = (
+                    "Action not sent: this command requires Manual Tune mode."
+                )
+                self._set_status_message()
+                return
+        if action.kind == "manual_set":
+            try:
+                command = capacitor_command(action.channel, int(action.value))
+            except (TypeError, ValueError) as error:
+                self._action_queue.popleft()
+                self._status_message = f"Action not sent: {error}"
+                self._set_status_message()
+                return
+            request_kind = "manual"
+        elif action.kind == "manual_step":
+            current = status.c1 if action.channel == "C1" else status.c2
+            if current is None:
+                self._action_queue.popleft()
+                self._status_message = (
+                    f"Action not sent: {action.channel} position is unknown."
+                )
+                self._set_status_message()
+                return
+            try:
+                position = max(0, min(99, current + int(action.value)))
+                command = capacitor_command(action.channel, position)
+            except (TypeError, ValueError) as error:
+                self._action_queue.popleft()
+                self._status_message = f"Action not sent: {error}"
+                self._set_status_message()
+                return
+            request_kind = "manual"
+        elif action.kind == "preset_store":
+            try:
+                command = store_preset_command(action.value)
+            except ValueError as error:
+                self._action_queue.popleft()
+                self._status_message = f"Action not sent: {error}"
+                self._set_status_message()
+                return
+            request_kind = "preset"
+        elif action.kind == "preset_apply":
+            try:
+                command = preset_command(status.mode, action.value)
+            except ValueError as error:
+                self._action_queue.popleft()
+                self._status_message = f"Action not sent: {error}"
+                self._set_status_message()
+                return
+            if action.value == "C" and not self._allow_auto_preset_c:
+                self._action_queue.popleft()
+                self._status_message = "Action not sent: Preset C is disabled in Settings."
+                self._set_status_message()
+                return
+            request_kind = "preset"
+        elif action.kind == "mode_change":
+            if status.mode == action.value:
+                self._action_queue.popleft()
+                self._status_message = f"Device remains in {action.value}."
+                self._set_status_message()
+                return
+            self._transition_target = action.value
+            if status.mode == "Analog Remote":
+                self._transition_step = "mode_loc"
+                command = "LOC"
+                request_kind = "mode_loc"
+            else:
+                self._transition_step = "mode_tam"
+                command = "TAM"
+                request_kind = "mode_tam"
+            target = action.value
+        else:
+            self._action_queue.popleft()
+            self._status_message = f"Action not sent: unsupported action {action.kind}."
+            self._set_status_message()
+            return
+
+        if request_kind == "manual" and now < self._manual_lockout_until:
+            return
+        if not self._start_request(request_kind, command, target):
+            return
+        self._action_queue.popleft()
+        if request_kind == "manual":
+            self._manual_lockout_until = (
+                time.monotonic() + self.manual_command_lockout_seconds
+            )
+        self._status_message = f"Sending {command}; awaiting device response."
+        self._set_status_message()
 
     def _start_request(self, kind: str, command: str, target: Optional[str] = None) -> bool:
         self._request_id += 1
@@ -462,41 +681,56 @@ class MW10DApp:
         if not self.worker.submit(request.request_id, request.command):
             self._pending = None
             return False
-        if kind == "act":
-            self._last_status = None
-            self._show_unknown_readbacks()
-            self._next_act = time.monotonic() + self.poll_interval
-        elif kind == "rfv":
-            self._next_rfv = time.monotonic() + self.rfv_interval
+        if kind in ("act", "rfv", "rut"):
+            self._start_poll_wait()
+        if kind == "rfv":
             self._fault_label.configure(text="Fault vector: Pending")
         elif kind == "rut":
-            self._next_rut = time.monotonic() + self.rut_interval
             self._uptime = "Unknown"
             self._uptime_label.configure(text="Device uptime: Unknown")
-        else:
-            self._invalidate_status("Waiting for fresh device readback.")
+        elif kind not in ("act", "rfv"):
+            self._status_message = "Waiting for fresh device readback."
         self._refresh_controls()
         return True
+
+    def _start_poll_wait(self) -> None:
+        if not self._poll_wait_started:
+            self._poll_wait_started = time.monotonic()
 
     def _handle_worker_event(self, event: WorkerEvent) -> None:
         if event.kind == "connected":
             self._connection_label.configure(text="Connected")
             self._status_message = event.message
             self._next_act = self._next_rut = self._next_rfv = 0.0
-            self._invalidate_status("Connected; waiting for device readback.")
+            if self._last_status is None:
+                self._invalidate_status("Connected; waiting for device readback.")
+            else:
+                self._mark_link_state_stale()
+            self._poll_wait_started = 0.0
+            self._action_readback_required = True
             self._append_terminal(event.message + "\n")
         elif event.kind == "connection_error":
             self._connection_label.configure(text="Connecting - retry scheduled")
+            queued_actions = len(self._action_queue)
+            self._cancel_queued_actions()
             self._status_message = f"Connection error: {event.message}"
-            self._invalidate_all(self._status_message)
+            if queued_actions:
+                self._status_message += f" {queued_actions} queued action(s) canceled."
+            self._mark_link_state_stale()
             self._append_terminal(self._status_message + "\n")
         elif event.kind == "disconnected":
             self._connection_label.configure(text="Disconnected - reconnecting")
+            queued_actions = len(self._action_queue)
+            self._cancel_queued_actions()
             self._status_message = event.message
-            self._invalidate_all(self._status_message)
+            if queued_actions:
+                self._status_message += f" {queued_actions} queued action(s) canceled."
+            self._mark_link_state_stale()
             self._append_terminal(event.message + "\n")
         elif event.kind == "sent":
             timestamp = time.strftime("%H:%M:%S")
+            if self._pending is not None and self._pending.kind in ("act", "rfv", "rut"):
+                self._start_poll_wait()
             self._append_terminal(f"\r\n> [{timestamp}] {event.command}\r\n")
         elif event.kind in ("data",):
             self._append_bytes(event.data)
@@ -505,6 +739,8 @@ class MW10DApp:
             if self._pending is not None and self._pending.request_id == event.request_id:
                 self._pending = None
             self._invalidate_all("Device reboot detected; state cleared.")
+            self._action_queue.clear()
+            self._action_readback_required = True
             self._next_act = self._next_rut = self._next_rfv = 0.0
             self._transition_target = None
             self._transition_step = None
@@ -513,16 +749,43 @@ class MW10DApp:
             request = self._pending
             if request is None or request.request_id != event.request_id:
                 return
+            if event.elapsed_seconds is not None:
+                self._append_terminal(
+                    f"\n[{request.command} response time: "
+                    f"{event.elapsed_seconds:.3f} s]\n"
+                )
             self._pending = None
             if event.kind == "response":
                 self._handle_response(request, event.data)
             elif event.kind == "rejected":
                 self._status_message = f"Device rejected {request.command}."
-                self._invalidate_status(self._status_message)
+                if request.kind == "act":
+                    self._poll_wait_started = time.monotonic()
+                    self._action_readback_required = True
+                    self._next_act = time.monotonic() + self.poll_interval
+                elif request.kind in ("manual", "preset", "mode_loc", "mode_tam"):
+                    self._action_readback_required = True
+                    self._next_act = time.monotonic()
+                    if request.kind in ("mode_loc", "mode_tam"):
+                        self._abort_mode_transition(self._status_message)
+                elif request.kind == "rfv":
+                    self._next_rfv = time.monotonic() + self.rfv_interval
+                elif request.kind == "rut":
+                    self._next_rut = time.monotonic() + self.rut_interval
+                else:
+                    if request.kind == "maintenance":
+                        self._invalidate_all(self._status_message)
                 self._after_action_failure(request)
             else:
                 self._status_message = event.message or f"Serial error: {event.message}"
-                self._invalidate_all(self._status_message)
+                if request.kind == "act":
+                    self._status_message = "ACT polling timed out; showing the last known state."
+                    self._action_readback_required = True
+                    if not self._poll_wait_started:
+                        self._poll_wait_started = time.monotonic()
+                else:
+                    self._action_readback_required = True
+                    self._next_act = time.monotonic()
                 self._transition_target = None
                 self._transition_step = None
         elif event.kind == "close_error":
@@ -534,24 +797,33 @@ class MW10DApp:
         now = time.monotonic()
         if request.kind == "act":
             status = extract_act_status(response)
+            self._poll_wait_started = 0.0
             if status is None:
                 self._record_graph_gap(now)
-                self._invalidate_status("Invalid ACT response; state remains unknown.")
+                self._poll_wait_started = now
+                self._next_act = now + self.poll_interval
+                self._status_message = "Invalid ACT response; showing the last known state."
                 if self._transition_step in ("await_loc_readback", "await_tam_readback"):
                     self._abort_mode_transition("Could not verify the selected mode.")
                 return
+            self._poll_wait_started = 0.0
+            self._action_readback_required = False
             self._last_status = status
             self._last_status_at = now
+            self._next_act = now + self.poll_interval
             self._update_readback_display(status)
             self._status_message = "ACT status updated."
             self._record_graph_sample(status, now)
             self._advance_mode_transition(status)
         elif request.kind == "rfv":
+            self._poll_wait_started = 0.0
+            self._next_rfv = now + self.rfv_interval
             vector = parse_fault_vector(response)
             self._fault_at = now
             if vector is None:
                 self._fault_vector = None
                 self._fault_label.configure(text="Fault vector: Unknown")
+                self._next_rfv = now + self.rfv_interval
                 self._status_message = "Could not parse RFV response; controls remain locked."
             else:
                 self._fault_vector = vector
@@ -565,6 +837,8 @@ class MW10DApp:
                     self._fault_label.configure(text=f"Fault vector: OK (0x{vector:04X})")
                     self._status_message = "Fault vector clear."
         elif request.kind == "rut":
+            self._poll_wait_started = 0.0
+            self._next_rut = now + self.rut_interval
             uptime = parse_uptime(response)
             self._uptime = uptime or "Unknown"
             self._uptime_label.configure(text=f"Device uptime: {self._uptime}")
@@ -579,19 +853,23 @@ class MW10DApp:
             self._next_act = now
             self._status_message = "Tune mode command sent; verifying device mode."
         elif request.kind == "manual":
+            self._action_readback_required = True
             self._status_message = f"{request.command} acknowledged; awaiting fresh ACT."
             self._next_act = now
         elif request.kind == "preset":
+            self._action_readback_required = True
             self._status_message = f"{request.command} acknowledged; awaiting fresh ACT."
             self._next_act = now
         elif request.kind == "maintenance":
             self._status_message = "Maintenance command completed; re-reading device state."
             self._invalidate_all(self._status_message)
+            self._action_readback_required = True
             self._next_act = self._next_rfv = self._next_rut = now
         self._refresh_controls()
 
     def _after_action_failure(self, request: PendingRequest) -> None:
-        self._next_act = time.monotonic()
+        if request.kind != "act":
+            self._next_act = time.monotonic()
         if request.kind == "rfv":
             self._fault_vector = None
             self._fault_label.configure(text="Fault vector: Unknown")
@@ -629,44 +907,15 @@ class MW10DApp:
     def _request_mode_change(self, target: str) -> None:
         if target not in ("Manual Tune", "Auto Tune"):
             return
-        if not self._control_state_ready():
-            self._status_message = "Mode changes require fresh status and a clear fault vector."
-            self._set_status_message()
-            return
-        already_selected = self._last_status.mode == target
         confirmed = messagebox.askyesno(
             "Confirm mode change",
-            (
-                f"The device is already in {target}. Keep this mode?"
-                if already_selected
-                else f"Change the MW-10D to {target}?\n\n"
-            )
-            +
+            f"Change the MW-10D to {target}?\n\n"
             "This changes device behavior. The controller will verify the result.",
             parent=self.root,
         )
         if not confirmed:
             return
-        if already_selected:
-            self._status_message = f"Device remains in {target}."
-            self._set_status_message()
-            return
-
-        self._transition_target = target
-        if self._last_status.mode == "Analog Remote":
-            self._transition_step = "mode_loc"
-            sent = self._start_request("mode_loc", "LOC", target)
-        else:
-            self._transition_step = "mode_tam"
-            sent = self._start_request("mode_tam", "TAM", target)
-        if not sent:
-            self._transition_target = None
-            self._transition_step = None
-            self._status_message = "Mode command not sent; serial worker is busy."
-            self._set_status_message()
-            return
-        self._status_message = f"Requesting {target}; waiting for device acknowledgement."
-        self._set_status_message()
+        self._enqueue_action(ActionIntent("mode_change", target))
 
     def _open_mode_popup(self) -> None:
         popup = tk.Toplevel(self.root)
@@ -694,42 +943,25 @@ class MW10DApp:
         self._request_mode_change(target)
 
     def _apply_preset(self) -> None:
-        if not self._control_state_ready() or self._last_status is None:
-            self._status_message = "Preset actions require fresh status and a clear fault vector."
-            self._set_status_message()
-            return
         preset = self._preset_value.get().upper()
-        try:
-            command = preset_command(self._last_status.mode, preset)
-        except ValueError as error:
-            self._status_message = str(error)
+        if not preset:
+            self._status_message = "Select a preset first."
             self._set_status_message()
             return
         if preset == "C" and not self._allow_auto_preset_c:
             self._status_message = "Preset C is disabled until enabled in Settings."
             self._set_status_message()
             return
-        if self._last_status.mode == "Manual Tune":
-            action_warning = (
-                "This recalls capacitor positions and may move the steppers. "
-                "Confirm only when safe."
-            )
-        else:
-            action_warning = (
-                "This changes the Auto Tune starting preset and may affect the next tune."
-            )
         confirmed = messagebox.askyesno(
             "Confirm preset action",
-            f"Apply preset {preset} using {command}?\n\n{action_warning}",
+            f"Apply preset {preset}?\n\n"
+            "In Manual Tune this recalls capacitor positions and may move the steppers. "
+            "In Auto Tune it changes the starting preset.",
             parent=self.root,
         )
         if not confirmed:
             return
-        if not self._start_request("preset", command):
-            self._status_message = "Preset command not sent; serial worker is busy."
-            self._set_status_message()
-            return
-        self._invalidate_status("Preset command sent; waiting for fresh readback.")
+        self._enqueue_action(ActionIntent("preset_apply", preset))
 
     def _open_settings(self) -> None:
         popup = tk.Toplevel(self.root)
@@ -742,6 +974,10 @@ class MW10DApp:
 
         act_interval = tk.StringVar(value=f"{self.poll_interval:g}")
         rfv_interval = tk.StringVar(value=f"{self.rfv_interval:g}")
+        response_timeout = tk.StringVar(value=f"{self.response_timeout_seconds:g}")
+        status_stale = tk.StringVar(value=f"{self.status_stale_seconds:g}")
+        poll_timeout = tk.StringVar(value=f"{self.poll_timeout_seconds:g}")
+        manual_lockout = tk.StringVar(value=f"{self.manual_command_lockout_seconds:g}")
         allow_preset_c = tk.BooleanVar(value=self._allow_auto_preset_c)
         theme_name = tk.StringVar(value=self._theme_name.title())
         ttk.Label(frame, text="ACT poll interval (seconds)").grid(
@@ -750,20 +986,74 @@ class MW10DApp:
         ttk.Entry(frame, textvariable=act_interval, width=12).grid(
             row=0, column=1, sticky="e", pady=4
         )
+        ttk.Label(
+            frame,
+            text="Minimum pause after an ACT reply before requesting the next status.",
+            wraplength=400,
+        ).grid(row=1, column=0, columnspan=2, sticky="w")
         ttk.Label(frame, text="Fault/error poll interval (seconds)").grid(
-            row=1, column=0, sticky="w", padx=(0, 12), pady=4
+            row=2, column=0, sticky="w", padx=(0, 12), pady=4
         )
         ttk.Entry(frame, textvariable=rfv_interval, width=12).grid(
-            row=1, column=1, sticky="e", pady=4
+            row=2, column=1, sticky="e", pady=4
         )
+        ttk.Label(
+            frame,
+            text="How often to poll device fault vectors; shorter intervals detect faults sooner.",
+            wraplength=400,
+        ).grid(row=3, column=0, columnspan=2, sticky="w")
+        ttk.Label(frame, text="Serial response timeout (seconds)").grid(
+            row=4, column=0, sticky="w", padx=(0, 12), pady=4
+        )
+        ttk.Entry(frame, textvariable=response_timeout, width=12).grid(
+            row=4, column=1, sticky="e", pady=4
+        )
+        ttk.Label(
+            frame,
+            text="How long to wait for a complete command reply before reconnecting.",
+            wraplength=400,
+        ).grid(row=5, column=0, columnspan=2, sticky="w")
+        ttk.Label(frame, text="ACT readback stale delay (seconds)").grid(
+            row=6, column=0, sticky="w", padx=(0, 12), pady=4
+        )
+        ttk.Entry(frame, textvariable=status_stale, width=12).grid(
+            row=6, column=1, sticky="e", pady=4
+        )
+        ttk.Label(
+            frame,
+            text="How long the backend may use an ACT readback before requiring a new one.",
+            wraplength=400,
+        ).grid(row=7, column=0, columnspan=2, sticky="w")
+        ttk.Label(frame, text="Polling timeout (seconds)").grid(
+            row=8, column=0, sticky="w", padx=(0, 12), pady=4
+        )
+        ttk.Entry(frame, textvariable=poll_timeout, width=12).grid(
+            row=8, column=1, sticky="e", pady=4
+        )
+        ttk.Label(
+            frame,
+            text="After this delay without ACT data, the state is marked possibly stale.",
+            wraplength=400,
+        ).grid(row=9, column=0, columnspan=2, sticky="w")
+        ttk.Label(frame, text="Manual command lockout (seconds)").grid(
+            row=10, column=0, sticky="w", padx=(0, 12), pady=4
+        )
+        ttk.Entry(frame, textvariable=manual_lockout, width=12).grid(
+            row=10, column=1, sticky="e", pady=4
+        )
+        ttk.Label(
+            frame,
+            text="Minimum pause between sending manual stepper commands.",
+            wraplength=400,
+        ).grid(row=11, column=0, columnspan=2, sticky="w")
         ttk.Separator(frame).grid(
-            row=2, column=0, columnspan=2, sticky="ew", pady=(8, 10)
+            row=12, column=0, columnspan=2, sticky="ew", pady=(8, 10)
         )
         ttk.Label(
             frame,
             text="Preset C availability",
             font=("", 10, "bold"),
-        ).grid(row=3, column=0, columnspan=2, sticky="w")
+        ).grid(row=13, column=0, columnspan=2, sticky="w")
         ttk.Label(
             frame,
             text=(
@@ -771,14 +1061,14 @@ class MW10DApp:
                 "(DIP switch 12 ON). Enable only if the device configuration is known."
             ),
             wraplength=400,
-        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(4, 8))
+        ).grid(row=14, column=0, columnspan=2, sticky="w", pady=(4, 8))
         ttk.Checkbutton(
             frame,
             text="Allow Preset C in Auto Tune",
             variable=allow_preset_c,
-        ).grid(row=5, column=0, columnspan=2, sticky="w")
+        ).grid(row=15, column=0, columnspan=2, sticky="w")
         ttk.Label(frame, text="Color theme").grid(
-            row=6, column=0, sticky="w", padx=(0, 12), pady=(6, 0)
+            row=16, column=0, sticky="w", padx=(0, 12), pady=(6, 0)
         )
         ttk.Combobox(
             frame,
@@ -786,7 +1076,12 @@ class MW10DApp:
             values=("Light", "Dark", "Blue"),
             state="readonly",
             width=12,
-        ).grid(row=6, column=1, sticky="e", pady=(6, 0))
+        ).grid(row=16, column=1, sticky="e", pady=(6, 0))
+        ttk.Label(
+            frame,
+            text="Changes dashboard colors and the graph appearance.",
+            wraplength=400,
+        ).grid(row=17, column=0, columnspan=2, sticky="w")
         ttk.Button(
             frame,
             text="Save",
@@ -796,8 +1091,12 @@ class MW10DApp:
                 theme_name.get(),
                 act_interval.get(),
                 rfv_interval.get(),
+                response_timeout.get(),
+                status_stale.get(),
+                poll_timeout.get(),
+                manual_lockout.get(),
             ),
-        ).grid(row=7, column=0, columnspan=2, sticky="e", pady=(12, 0))
+        ).grid(row=18, column=0, columnspan=2, sticky="e", pady=(12, 0))
 
     def _save_settings(
         self,
@@ -806,12 +1105,27 @@ class MW10DApp:
         theme_name: str,
         act_interval_text: str,
         rfv_interval_text: str,
+        response_timeout_text: str,
+        status_stale_text: str,
+        poll_timeout_text: str,
+        manual_lockout_text: str,
     ) -> None:
         try:
             act_interval = positive_seconds(act_interval_text.strip())
             rfv_interval = positive_seconds(rfv_interval_text.strip())
+            response_timeout = positive_seconds(response_timeout_text.strip())
+            status_stale = positive_seconds(status_stale_text.strip())
+            poll_timeout = positive_seconds(poll_timeout_text.strip())
+            manual_lockout = positive_seconds(manual_lockout_text.strip())
         except argparse.ArgumentTypeError as error:
             messagebox.showerror("Invalid setting", str(error), parent=popup)
+            return
+        if response_timeout <= poll_timeout:
+            messagebox.showerror(
+                "Invalid setting",
+                "Serial response timeout must be greater than the polling timeout.",
+                parent=popup,
+            )
             return
         theme_name = theme_name.lower()
         if theme_name not in ("light", "dark", "blue"):
@@ -820,6 +1134,11 @@ class MW10DApp:
 
         self.poll_interval = act_interval
         self.rfv_interval = rfv_interval
+        self.response_timeout_seconds = response_timeout
+        self.worker.response_timeout = response_timeout
+        self.status_stale_seconds = status_stale
+        self.poll_timeout_seconds = poll_timeout
+        self.manual_command_lockout_seconds = manual_lockout
         self._next_act = time.monotonic() + self.poll_interval
         self._next_rfv = time.monotonic() + self.rfv_interval
         self._allow_auto_preset_c = allow_preset_c
@@ -981,21 +1300,15 @@ class MW10DApp:
         self._render_graph()
 
     def _step_capacitor(self, channel: str, delta: int) -> None:
-        if not self._manual_controls_ready() or self._last_status is None:
-            self._status_message = "Manual controls require fresh Manual Tune status and a clear fault vector."
+        if self._last_status is not None and self._last_status.mode != "Manual Tune":
+            self._status_message = "Manual capacitor commands are only available in Manual Tune."
             self._set_status_message()
             return
-        current = self._last_status.c1 if channel == "C1" else self._last_status.c2
-        if current is None:
-            self._status_message = f"{channel} position is unknown; no move sent."
-            self._set_status_message()
-            return
-        position = max(0, min(99, current + delta))
-        self._send_manual_position(channel, position)
+        self._enqueue_action(ActionIntent("manual_step", str(delta), channel))
 
     def _set_capacitor(self, channel: str) -> None:
-        if not self._manual_controls_ready():
-            self._status_message = "Manual controls require fresh Manual Tune status and a clear fault vector."
+        if self._last_status is not None and self._last_status.mode != "Manual Tune":
+            self._status_message = "Manual capacitor commands are only available in Manual Tune."
             self._set_status_message()
             return
         text = self._position_entries[channel].get().strip()
@@ -1003,20 +1316,30 @@ class MW10DApp:
             self._status_message = "Enter a whole-number capacitor position from 0 to 99."
             self._set_status_message()
             return
-        self._send_manual_position(channel, int(text))
+        if self._enqueue_action(ActionIntent("manual_set", text, channel)):
+            self._position_entries[channel].delete(0, tk.END)
 
-    def _send_manual_position(self, channel: str, position: int) -> None:
+    def _store_preset(self) -> None:
+        if self._last_status is not None and self._last_status.mode != "Manual Tune":
+            self._status_message = "Preset storage is only available in Manual Tune."
+            self._set_status_message()
+            return
+        preset = self._preset_store_value.get().upper()
         try:
-            command = capacitor_command(channel, position)
+            command = store_preset_command(preset)
         except ValueError as error:
             self._status_message = str(error)
             self._set_status_message()
             return
-        if not self._start_request("manual", command):
-            self._status_message = "Stepper command not sent; serial worker is busy."
-            self._set_status_message()
+        confirmed = messagebox.askyesno(
+            "Confirm preset overwrite",
+            f"Store the current C1 and C2 positions as preset {preset} using {command}?\n\n"
+            "This will overwrite preset data in that location.",
+            parent=self.root,
+        )
+        if not confirmed:
             return
-        self._invalidate_status("Stepper command sent; waiting for fresh ACT.")
+        self._enqueue_action(ActionIntent("preset_store", preset))
 
     def _send_maintenance_command(self, _event=None) -> None:
         text = self._terminal_entry.get()
@@ -1031,6 +1354,7 @@ class MW10DApp:
             self._pending is not None
             or self.worker.busy
             or not self.worker.connected
+            or self._action_queue
             or self._transition_target is not None
         ):
             self._status_message = "Maintenance command not sent: serial link is busy or disconnected."
@@ -1077,11 +1401,8 @@ class MW10DApp:
         self._device_state_label.configure(
             text=f"State: {status.mode or 'Unknown'}"
         )
-        self._mode_button.configure(text=f"Mode: {status.mode or 'Unknown'}")
-        for channel, value in (("C1", status.c1), ("C2", status.c2)):
-            if value is not None and not self._position_entries[channel].get():
-                self._position_entries[channel].insert(0, str(value))
-        self._preset_value.set(status.preset or "")
+        self._mode_display.configure(text=f"Mode: {status.mode or 'Unknown'}")
+        self._preset_display.configure(text=f"Preset: {status.preset or 'Unknown'}")
         self._update_preset_controls()
         self._update_led()
 
@@ -1089,7 +1410,8 @@ class MW10DApp:
         for label in self._readback_labels.values():
             label.configure(text="Unknown")
         self._device_state_label.configure(text="State: Unknown")
-        self._mode_button.configure(text="Mode: Unknown")
+        self._mode_display.configure(text="Mode: Unknown")
+        self._preset_display.configure(text="Preset: Unknown")
         self._update_preset_controls()
         self._update_led()
 
@@ -1099,10 +1421,12 @@ class MW10DApp:
             values = tuple("0123456789")
         elif mode == "Auto Tune":
             values = tuple("0123456789AB" + ("C" if self._allow_auto_preset_c else ""))
+        elif mode is None:
+            values = tuple("0123456789AB" + ("C" if self._allow_auto_preset_c else ""))
         else:
             values = ()
         self._preset_select.configure(values=values)
-        state = "readonly" if values and self._control_state_ready() else "disabled"
+        state = "readonly" if values and mode != "Analog Remote" else "disabled"
         self._preset_select.configure(state=state)
         self._preset_apply.configure(state="normal" if state == "readonly" else "disabled")
 
@@ -1207,33 +1531,20 @@ class MW10DApp:
             y = bottom - (value - low) / (high - low) * (bottom - top)
             segment.extend((x, y))
 
-    def _control_state_ready(self) -> bool:
-        return (
-            self.worker.connected
-            and not self.worker.busy
-            and self._pending is None
-            and self._last_status is not None
-            and time.monotonic() - self._last_status_at < STATUS_STALE_SECONDS
-            and self._fault_vector == 0
-            and time.monotonic() - self._fault_at < FAULT_STALE_SECONDS
-        )
-
-    def _manual_controls_ready(self) -> bool:
-        return (
-            self._control_state_ready()
-            and self._last_status is not None
-            and self._last_status.mode == "Manual Tune"
-        )
-
     def _refresh_controls(self) -> None:
-        enabled = self._manual_controls_ready()
+        mode = self._last_status.mode if self._last_status is not None else None
+        enabled = mode in (None, "Manual Tune")
         state = "normal" if enabled else "disabled"
         for widget in self._manual_widgets:
             widget.configure(state=state)
+        store_state = "normal" if enabled else "disabled"
+        self._preset_store_select.configure(state="readonly" if store_state == "normal" else "disabled")
+        self._preset_store_button.configure(state=store_state)
         terminal_ready = (
             self.worker.connected
             and not self.worker.busy
             and self._pending is None
+            and not self._action_queue
             and self._transition_target is None
         )
         self._terminal_send.configure(state="normal" if terminal_ready else "disabled")
@@ -1242,14 +1553,23 @@ class MW10DApp:
 
     def _update_led(self) -> None:
         if not self.worker.connected:
-            color = "#c43b32"
+            color = "#d2a12e"
         elif self._fault_vector not in (0, None):
             color = "#c43b32"
+        elif self._poll_wait_started and (
+            time.monotonic() - self._poll_wait_started >= self.poll_timeout_seconds
+        ):
+            color = "#d2a12e"
+        elif self._pending is not None and self._pending.kind in ("act", "rfv", "rut"):
+            color = "#3a9d55"
         elif (
-            self._pending is not None
-            or self._last_status is None
+            self._last_status is not None
+            and time.monotonic() - self._last_status_at >= self.poll_timeout_seconds
+        ):
+            color = "#d2a12e"
+        elif (
+            self._last_status is None
             or self._fault_vector is None
-            or time.monotonic() - self._last_status_at >= STATUS_STALE_SECONDS
         ):
             color = "#d2a12e"
         else:
@@ -1262,9 +1582,21 @@ class MW10DApp:
         self._status_message = message
         self._set_status_message()
 
+    def _mark_link_state_stale(self) -> None:
+        if self._last_status is not None:
+            self._device_state_label.configure(
+                text=f"State: {self._last_status.mode or 'Unknown'} (possibly stale)"
+            )
+        self._poll_wait_started = time.monotonic() - self.poll_timeout_seconds
+        self._fault_vector = None
+        self._fault_at = 0.0
+        self._fault_label.configure(text="Fault vector: Unknown")
+        self._refresh_controls()
+
     def _invalidate_all(self, message: str) -> None:
         self._record_graph_gap(time.monotonic())
         self._invalidate_status(message)
+        self._poll_wait_started = 0.0
         self._fault_vector = None
         self._fault_at = 0.0
         self._uptime = "Unknown"
@@ -1275,7 +1607,9 @@ class MW10DApp:
     def _abort_mode_transition(self, message: str) -> None:
         self._transition_target = None
         self._transition_step = None
-        self._invalidate_status(message)
+        self._action_readback_required = True
+        self._status_message = message
+        self._set_status_message()
 
     def _set_status_message(self) -> None:
         self._status_label.configure(text=self._status_message)
@@ -1294,7 +1628,7 @@ def main() -> int:
     worker = SerialWorker(
         port=args.port,
         baudrate=args.baudrate,
-        response_timeout=RESPONSE_TIMEOUT_SECONDS,
+        response_timeout=args.response_timeout,
         reconnect_delays=args.retry_delays,
     )
     try:

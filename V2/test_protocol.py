@@ -7,6 +7,7 @@ from protocol import (
     parse_fault_vector,
     parse_uptime,
     preset_command,
+    store_preset_command,
     validate_maintenance_command,
 )
 
@@ -70,12 +71,15 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(capacitor_command("C2", 99), "SCT 99")
         self.assertEqual(preset_command("Manual Tune", "4"), "RCL 4")
         self.assertEqual(preset_command("Auto Tune", "B"), "MOD B")
+        self.assertEqual(store_preset_command("4"), "STO 4")
 
     def test_rejects_invalid_positions_and_manual_special_presets(self) -> None:
         with self.assertRaises(ValueError):
             capacitor_command("C1", 100)
         with self.assertRaises(ValueError):
             preset_command("Manual Tune", "A")
+        with self.assertRaises(ValueError):
+            store_preset_command("A")
 
     def test_validates_raw_maintenance_commands(self) -> None:
         self.assertEqual(validate_maintenance_command("RUT="), "RUT=")

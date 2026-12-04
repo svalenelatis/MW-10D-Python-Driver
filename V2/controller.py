@@ -15,6 +15,7 @@ SUCCESS_MARKER = b"\r\n*"
 ERROR_MARKER = b"\r\n\x07?"
 BOOT_MARKER = b"\r\n\x07{*}"
 RECONNECT_DELAYS = (1.0, 2.0, 5.0, 10.0)
+DEFAULT_RESPONSE_TIMEOUT_SECONDS = 5.0
 
 
 @dataclass(frozen=True)
@@ -24,6 +25,7 @@ class WorkerEvent:
     command: Optional[str] = None
     data: bytes = b""
     message: str = ""
+    elapsed_seconds: Optional[float] = None
 
 
 class SerialWorker:
@@ -33,10 +35,12 @@ class SerialWorker:
         self,
         port: str = "/dev/ttyUSB0",
         baudrate: int = 9600,
-        response_timeout: float = 1.0,
+        response_timeout: float = DEFAULT_RESPONSE_TIMEOUT_SECONDS,
         serial_factory: Optional[Callable[..., object]] = None,
         reconnect_delays: Tuple[float, ...] = RECONNECT_DELAYS,
     ) -> None:
+        if not math.isfinite(response_timeout) or response_timeout <= 0:
+            raise ValueError("Response timeout must be a positive finite number.")
         self.port = port
         self.baudrate = baudrate
         self.response_timeout = response_timeout
@@ -48,7 +52,7 @@ class SerialWorker:
         self._reconnect_delays = reconnect_delays
         self._idle_tail = bytearray()
         self.events: Queue = Queue()
-        self._requests: Queue = Queue(maxsize=1)
+        self._requests: Queue = Queue(maxsize=16)
         self._stop = threading.Event()
         self._state_lock = threading.Lock()
         self._connected = False
@@ -77,14 +81,13 @@ class SerialWorker:
 
     def submit(self, request_id: int, command: str) -> bool:
         with self._state_lock:
-            if not self._connected or self._busy or self._stop.is_set():
+            if not self._connected or self._stop.is_set():
                 return False
-            self._busy = True
             try:
                 self._requests.put_nowait((request_id, command))
             except Full:
-                self._busy = False
                 return False
+            self._busy = True
         return True
 
     def close(self) -> None:
@@ -154,11 +157,11 @@ class SerialWorker:
     def _execute_request(self, request) -> None:
         request_id, command = request
         try:
+            started_at = time.monotonic()
             wire_data = command.encode("ascii") + b"\r"
             self._connection.write(wire_data)
             self.events.put(WorkerEvent("sent", request_id, command, wire_data))
             response = bytearray()
-            started_at = time.monotonic()
             while not self._stop.is_set():
                 data = self._read_bytes()
                 if data:
@@ -168,7 +171,13 @@ class SerialWorker:
                         marker, kind, end = completion
                         transaction_data = bytes(response[:end])
                         self.events.put(
-                            WorkerEvent(kind, request_id, command, transaction_data)
+                            WorkerEvent(
+                                kind,
+                                request_id,
+                                command,
+                                transaction_data,
+                                elapsed_seconds=time.monotonic() - started_at,
+                            )
                         )
                         trailing = bytes(response[end:])
                         if trailing:
@@ -184,6 +193,7 @@ class SerialWorker:
                             command,
                             bytes(response),
                             f"Timed out waiting for {command} response.",
+                            elapsed_seconds=time.monotonic() - started_at,
                         )
                     )
                     self._drop_connection("Command response timed out.")
@@ -195,7 +205,7 @@ class SerialWorker:
             self._drop_connection(f"Serial I/O failed: {error}")
         finally:
             with self._state_lock:
-                self._busy = False
+                self._busy = not self._requests.empty()
 
     def _read_bytes(self) -> bytes:
         waiting = self._connection.in_waiting

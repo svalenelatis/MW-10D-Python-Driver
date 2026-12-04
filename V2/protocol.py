@@ -152,6 +152,13 @@ def preset_command(mode: str, preset: str) -> str:
     raise ValueError("Presets are unavailable in the current mode.")
 
 
+def store_preset_command(preset: str) -> str:
+    preset = preset.upper()
+    if preset not in "0123456789":
+        raise ValueError("Manual Tune preset storage supports locations 0-9 only.")
+    return f"STO {preset}"
+
+
 def validate_maintenance_command(text: str) -> str:
     command = text.strip()
     if not command:
